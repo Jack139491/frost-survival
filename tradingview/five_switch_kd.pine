@@ -1,0 +1,26 @@
+//@version=6
+// 5 分鐘當沖五路財神 — 副圖 1:台式 KD(14, 2, 2),對應開關 (3)
+indicator("五路財神 KD", shorttitle = "KD(14,2,2)", overlay = false)
+
+kdLen   = input.int(14, "KD 週期", minval = 1)
+kSmooth = input.int(2,  "K 平滑",  minval = 1)
+dSmooth = input.int(2,  "D 平滑",  minval = 1)
+
+// 台式 KD:K = K[1] × (n−1)/n + RSV / n,D 同理(與主圖、回測相同)
+hh  = ta.highest(high, kdLen)
+ll  = ta.lowest(low, kdLen)
+rsv = na(hh) or na(ll) or hh == ll ? 50.0 : (close - ll) / (hh - ll) * 100
+var float k = 50.0
+var float d = 50.0
+k := (k * (kSmooth - 1) + rsv) / kSmooth
+d := (d * (dSmooth - 1) + k) / dSmooth
+
+hline(80, "80", color = color.new(color.gray, 50), linestyle = hline.style_dotted)
+hline(50, "50", color = color.gray, linestyle = hline.style_solid)
+hline(20, "20", color = color.new(color.gray, 50), linestyle = hline.style_dotted)
+plot(k, "K", color = color.red, linewidth = 2)
+plot(d, "D", color = color.blue, linewidth = 1)
+
+plotshape(ta.crossover(k, d) and k > 50,  "(3) 50 以上黃金交叉", shape.triangleup,   location.bottom, color.red,  size = size.tiny)
+plotshape(ta.crossunder(k, d) and k < 50, "(3) 50 以下死亡交叉", shape.triangledown, location.top,    color.lime, size = size.tiny)
+bgcolor(k > d and k > 50 ? color.new(color.red, 92) : k < d and k < 50 ? color.new(color.green, 92) : na, title = "開關 (3) 打開")

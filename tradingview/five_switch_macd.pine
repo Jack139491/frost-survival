@@ -1,0 +1,21 @@
+//@version=6
+// 5 分鐘當沖五路財神 — 副圖 2:MACD(9, 34, 9),對應開關 (4) 柱狀體翻紅/翻黑、(5) DIF 站上/跌破 0 軸
+indicator("五路財神 MACD", shorttitle = "MACD(9,34,9)", overlay = false)
+
+fastLen = input.int(9,  "快線",   minval = 1)
+slowLen = input.int(34, "慢線",   minval = 1)
+sigLen  = input.int(9,  "訊號線", minval = 1)
+
+dif = ta.ema(close, fastLen) - ta.ema(close, slowLen)
+sig = ta.ema(dif, sigLen)
+osc = dif - sig
+
+plot(osc, "柱狀體", style = plot.style_columns, color = osc >= 0 ? color.new(color.red, 35) : color.new(color.green, 35))
+plot(dif, "DIF", color = color.orange, linewidth = 2)
+plot(sig, "訊號線", color = color.blue)
+hline(0, "0 軸", color = color.gray)
+
+plotshape(ta.crossover(osc, 0),  "(4) 翻紅",      shape.circle,       location.bottom, color.red,  size = size.tiny)
+plotshape(ta.crossunder(osc, 0), "(4) 翻黑",      shape.circle,       location.top,    color.lime, size = size.tiny)
+plotshape(ta.crossover(dif, 0),  "(5) 站上 0 軸", shape.triangleup,   location.bottom, color.red,  size = size.tiny)
+plotshape(ta.crossunder(dif, 0), "(5) 跌破 0 軸", shape.triangledown, location.top,    color.lime, size = size.tiny)

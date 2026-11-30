@@ -1,0 +1,289 @@
+//@version=6
+// 5 分鐘當沖五路財神(股海老手)— 主圖
+// 3/18/60 均線、五個開關、A/B/C 波標記、微台 1 口虛擬部位與儀表板。
+// 規則見 docs/five_switch_spec.md;與 backtest/five_switch.py 逐根同序計算。
+indicator("五路財神 主圖", shorttitle = "五路財神", overlay = true, max_labels_count = 500)
+
+// ───── 參數(預設值照原圖)─────
+const string G_IND  = "指標"
+const string G_TRD  = "交易(微台 1 口)"
+const string G_SHOW = "顯示"
+const string TZ     = "Asia/Taipei"
+
+fastLen  = input.int(3,  "均線(快)",   minval = 1, group = G_IND)
+midLen   = input.int(18, "均線(中)",   minval = 1, group = G_IND)
+slowLen  = input.int(60, "均線(慢)",   minval = 1, group = G_IND)
+kdLen    = input.int(14, "KD 週期",    minval = 1, group = G_IND)
+kSmooth  = input.int(2,  "K 平滑",     minval = 1, group = G_IND)
+dSmooth  = input.int(2,  "D 平滑",     minval = 1, group = G_IND)
+macdFast = input.int(9,  "MACD 快線",  minval = 1, group = G_IND)
+macdSlow = input.int(34, "MACD 慢線",  minval = 1, group = G_IND)
+macdSig  = input.int(9,  "MACD 訊號線", minval = 1, group = G_IND)
+
+exitMode     = input.string("3/18 反叉", "出場方式", options = ["3/18 反叉", "1:2 停利"], group = G_TRD)
+pointValue   = input.float(10,      "每點價值(元)",       group = G_TRD)
+commission   = input.float(15,      "手續費(單邊,元)",    group = G_TRD)
+taxRate      = input.float(0.00002, "期交稅率",           group = G_TRD)
+slipPts      = input.float(2,       "滑價(點)",           group = G_TRD)
+costPts      = input.float(7,       "來回成本估計(點)",   group = G_TRD)
+maxTradeLoss = input.float(1500,    "單筆最大風險(元)",   group = G_TRD)
+maxSessLoss  = input.float(4000,    "單一時段最大虧損(元)", group = G_TRD)
+maxConsLoss  = input.int(3,         "連續虧損停手(筆)",   group = G_TRD)
+
+showAB   = input.bool(true, "標示 A / B",        group = G_SHOW)
+showBg   = input.bool(true, "五開關全開時塗底色", group = G_SHOW)
+showDash = input.bool(true, "儀表板",            group = G_SHOW)
+
+// ───── 指標 ─────
+maFast = ta.sma(close, fastLen)
+maMid  = ta.sma(close, midLen)
+maSlow = ta.sma(close, slowLen)
+
+// 台式 KD:K = K[1] × (n−1)/n + RSV / n,D 同理
+hh  = ta.highest(high, kdLen)
+ll  = ta.lowest(low, kdLen)
+rsv = na(hh) or na(ll) or hh == ll ? 50.0 : (close - ll) / (hh - ll) * 100
+var float k = 50.0
+var float d = 50.0
+k := (k * (kSmooth - 1) + rsv) / kSmooth
+d := (d * (dSmooth - 1) + k) / dSmooth
+
+dif = ta.ema(close, macdFast) - ta.ema(close, macdSlow)
+osc = dif - ta.ema(dif, macdSig)
+
+// ───── 五個開關 ─────
+s1L = maFast > maMid
+s1S = maFast < maMid
+s2L = maFast > maSlow
+s2S = maFast < maSlow
+s3L = k > d and k > 50
+s3S = k < d and k < 50
+s4L = osc > 0
+s4S = osc < 0
+s5L = dif > 0
+s5S = dif < 0
+allL  = s1L and s2L and s3L and s4L and s5L
+allS  = s1S and s2S and s3S and s4S and s5S
+slowL = s2L and s5L   // 慢開關:B 波回檔時必須維持
+slowS = s2S and s5S
+
+// ───── 交易時段(台北時間)─────
+// 訊號 K:日盤 09:05–13:15(結算日 12:55)、夜盤 15:20–04:30;時間出場:13:40(結算日 13:25)、04:55
+bool inDayWin     = not na(time(timeframe.period, "0905-1320:1234567", TZ))
+bool inDayWinSet  = not na(time(timeframe.period, "0905-1300:1234567", TZ))
+bool inNightWin   = not na(time(timeframe.period, "1520-0435:1234567", TZ))
+bool atDayExit    = not na(time(timeframe.period, "1340-1345:1234567", TZ))
+bool atDayExitSet = not na(time(timeframe.period, "1325-1330:1234567", TZ))
+bool atNightExit  = not na(time(timeframe.period, "0455-0500:1234567", TZ))
+// 結算日:每月第三個週三(遇假日順延的情況未處理)
+isSettle    = dayofweek(time, TZ) == dayofweek.wednesday and dayofmonth(time, TZ) >= 15 and dayofmonth(time, TZ) <= 21
+signalWin   = (isSettle ? inDayWinSet : inDayWin) or inNightWin
+timeExitBar = (isSettle ? atDayExitSet : atDayExit) or atNightExit
+newSession  = na(time[1]) or time - time[1] > 30 * 60 * 1000
+
+// ───── 虛擬部位 ─────
+type Book
+    int   pos      = 0
+    float entry    = na
+    float stop     = na
+    float target   = na
+    float risk     = na
+    int   pendDir  = 0
+    float pendStop = na
+    bool  pendExit = false
+    float sessPnl  = 0.0
+    int   consLoss = 0
+    bool  halted   = false
+    int   trades   = 0
+    int   exitBar  = -1
+
+var Book bk = Book.new()
+
+taxOf(float px) => math.round(px * pointValue * taxRate)
+
+method closeTrade(Book b, float px, string why) =>
+    float net = (px - b.entry) * b.pos * pointValue - 2 * commission - taxOf(b.entry) - taxOf(px)
+    label.new(bar_index, b.pos == 1 ? high : low, why + "\n" + (net >= 0 ? "+" : "") + str.tostring(net, "#"),
+         style = b.pos == 1 ? label.style_label_down : label.style_label_up,
+         color = color.new(color.gray, 15), textcolor = color.white, size = size.small)
+    b.sessPnl  := b.sessPnl + net
+    b.consLoss := net < 0 ? b.consLoss + 1 : 0
+    b.halted   := b.halted or b.consLoss >= maxConsLoss
+    b.trades   := b.trades + 1
+    b.exitBar  := bar_index
+    b.pos      := 0
+    b.entry    := na
+    b.stop     := na
+    b.target   := na
+    net
+
+// ───── A / B / C 波與部位:只在 K 棒收完時計算,不重繪 ─────
+var string phaseL = "idle"
+var string phaseS = "idle"
+var float  extL   = na
+var float  extS   = na
+string evL      = ""
+string evS      = ""
+int    entrySig = 0
+
+if barstate.isconfirmed
+    // A:五開關第一次全開;B:慢開關維持下任一開關關掉;C:五開關再次全開。每個 A 只做第一次 B→C。
+    if not slowL
+        phaseL := "idle"
+    else if phaseL == "idle" and allL
+        phaseL := "A"
+        evL    := "A"
+    else if phaseL == "A" and not allL
+        phaseL := "B"
+        evL    := "B"
+        extL   := low
+    else if phaseL == "B"
+        extL := math.min(extL, low)
+        if allL
+            phaseL := "done"
+            evL    := "C"
+
+    if not slowS
+        phaseS := "idle"
+    else if phaseS == "idle" and allS
+        phaseS := "A"
+        evS    := "A"
+    else if phaseS == "A" and not allS
+        phaseS := "B"
+        evS    := "B"
+        extS   := high
+    else if phaseS == "B"
+        extS := math.max(extS, high)
+        if allS
+            phaseS := "done"
+            evS    := "C"
+
+    // A 和 C 標在順勢那一側(多:K 棒下方),B 是回檔,標在另一側,避免與緊接的 C 重疊
+    if showAB and evL == "A"
+        label.new(bar_index, low, "A", style = label.style_label_up, color = color.new(color.red, 55), textcolor = color.white, size = size.tiny)
+    if showAB and evL == "B"
+        label.new(bar_index, high, "B", style = label.style_label_down, color = color.new(color.red, 55), textcolor = color.white, size = size.tiny)
+    if showAB and evS == "A"
+        label.new(bar_index, high, "A", style = label.style_label_down, color = color.new(color.green, 55), textcolor = color.white, size = size.tiny)
+    if showAB and evS == "B"
+        label.new(bar_index, low, "B", style = label.style_label_up, color = color.new(color.green, 55), textcolor = color.white, size = size.tiny)
+
+    // 0) 新時段:上一時段若還有部位,以上一根收盤平倉,並重設時段風控
+    if newSession
+        if bk.pos != 0
+            bk.closeTrade(close[1] - bk.pos * slipPts, "時段結束")
+        bk.sessPnl  := 0.0
+        bk.consLoss := 0
+        bk.halted   := false
+        bk.trades   := 0
+        bk.pendDir  := 0
+        bk.pendExit := false
+
+    // 1) 上一根的 C 訊號在這根開盤進場;開盤已穿過停損就放棄
+    if bk.pendDir != 0
+        int pd = bk.pendDir
+        if (open - bk.pendStop) * pd > 0
+            bk.pos    := pd
+            bk.entry  := open + pd * slipPts
+            bk.stop   := bk.pendStop
+            bk.risk   := (bk.entry - bk.stop) * pd
+            bk.target := bk.entry + pd * 2 * bk.risk
+        bk.pendDir := 0
+
+    // 2) 開盤出場:上一根收盤 3/18 反叉,或到了時間出場那根
+    if bk.pos != 0 and (bk.pendExit or timeExitBar)
+        bk.closeTrade(open - bk.pos * slipPts, bk.pendExit ? "3/18 反叉" : "時間出場")
+    bk.pendExit := false
+
+    // 3) 盤中停損 / 停利;同一根都碰到算停損
+    if bk.pos != 0
+        int  p       = bk.pos
+        bool hitStop = p == 1 ? low <= bk.stop : high >= bk.stop
+        bool hitTgt  = exitMode == "1:2 停利" and (p == 1 ? high >= bk.target : low <= bk.target)
+        if hitStop
+            bk.closeTrade((p == 1 ? math.min(open, bk.stop) : math.max(open, bk.stop)) - p * slipPts, "停損")
+        else if hitTgt
+            bk.closeTrade(p == 1 ? math.max(open, bk.target) : math.min(open, bk.target), "停利")
+
+    // 4) 收盤 3/18 反叉 → 下一根開盤出場
+    if bk.pos != 0 and exitMode == "3/18 反叉" and (bk.pos == 1 ? s1S : s1L)
+        bk.pendExit := true
+
+    // 5) C 訊號:停損放 B 波極點外 1 點,通過風控才在下一根開盤進場
+    int cDir = evL == "C" ? 1 : evS == "C" ? -1 : 0
+    if cDir != 0
+        float  cStop  = cDir == 1 ? extL - 1 : extS + 1
+        float  riskNT = ((close - cStop) * cDir + costPts) * pointValue
+        string why    = ""
+        if not signalWin
+            why := "時段外"
+        else if bk.pos != 0 or bk.pendDir != 0
+            why := "已有部位"
+        else if bk.halted
+            why := "連虧停手"
+        else if riskNT > maxTradeLoss
+            why := "風險過大"
+        else if math.max(0, -bk.sessPnl) + riskNT > maxSessLoss
+            why := "達時段上限"
+        if why == ""
+            bk.pendDir  := cDir
+            bk.pendStop := cStop
+            entrySig    := cDir
+        string txt = (cDir == 1 ? "C 多" : "C 空") + (why == "" ? "\n損 " + str.tostring(cStop, "#") : "\n略過:" + why)
+        label.new(bar_index, cDir == 1 ? low : high, txt,
+             style = cDir == 1 ? label.style_label_up : label.style_label_down,
+             color = why != "" ? color.gray : cDir == 1 ? color.red : color.green, textcolor = color.white, size = size.small)
+
+// ───── 畫面 ─────
+plot(maFast, "均線(快)", color = #d1d4dc, linewidth = 1)
+plot(maMid,  "均線(中)", color = #e76624, linewidth = 2)
+plot(maSlow, "均線(慢)", color = #338ced, linewidth = 2)
+plot(bk.pos != 0 ? bk.stop : na, "停損", color = color.gray, style = plot.style_linebr, linewidth = 2)
+plot(bk.pos != 0 and exitMode == "1:2 停利" ? bk.target : na, "停利", color = color.yellow, style = plot.style_linebr, linewidth = 2)
+bgcolor(showBg and allL ? color.new(color.red, 90) : showBg and allS ? color.new(color.green, 90) : na, title = "五開關全開")
+
+alertcondition(entrySig == 1,  "C 多進場",   "五路財神:多方 C 訊號,下一根開盤進場")
+alertcondition(entrySig == -1, "C 空進場",   "五路財神:空方 C 訊號,下一根開盤進場")
+alertcondition(bk.pendExit,    "3/18 反叉出場", "五路財神:3/18 反叉,下一根開盤出場")
+alertcondition(bk.exitBar == bar_index, "部位已出場", "五路財神:部位已出場(停損、停利、時間或反叉)")
+
+// ───── 儀表板 ─────
+var table dash = table.new(position.top_right, 3, 11, bgcolor = color.new(color.black, 15),
+     border_color = color.new(color.gray, 60), border_width = 1)
+
+dot(bool isOn) => isOn ? "●" : "○"
+phaseText(string ph) => ph == "A" ? "A 成立,等 B" : ph == "B" ? "B 回檔中" : ph == "done" ? "本波已出手" : "等待 A"
+cell(int col, int row, string txt, color tc) => table.cell(dash, col, row, txt, text_color = tc, text_size = size.small)
+
+if showDash and barstate.isfirst
+    table.merge_cells(dash, 1, 8, 2, 8)
+    table.merge_cells(dash, 1, 9, 2, 9)
+    table.merge_cells(dash, 1, 10, 2, 10)
+
+if showDash and barstate.islast
+    names  = array.from("(1) 3/18", "(2) 3/60", "(3) KD 50", "(4) MACD 柱", "(5) MACD 0 軸")
+    longs  = array.from(s1L, s2L, s3L, s4L, s5L)
+    shorts = array.from(s1S, s2S, s3S, s4S, s5S)
+    cell(0, 0, "五路財神", color.white)
+    cell(1, 0, "多", color.red)
+    cell(2, 0, "空", color.lime)
+    for i = 0 to 4
+        cell(0, i + 1, names.get(i), color.silver)
+        cell(1, i + 1, dot(longs.get(i)), longs.get(i) ? color.red : color.gray)
+        cell(2, i + 1, dot(shorts.get(i)), shorts.get(i) ? color.lime : color.gray)
+    cell(0, 6, "全開", color.silver)
+    cell(1, 6, dot(allL), allL ? color.red : color.gray)
+    cell(2, 6, dot(allS), allS ? color.lime : color.gray)
+    cell(0, 7, "階段", color.silver)
+    cell(1, 7, phaseText(phaseL), color.white)
+    cell(2, 7, phaseText(phaseS), color.white)
+    string posTxt = bk.pos == 1 ? "持多 " + str.tostring(bk.entry, "#") + ",損 " + str.tostring(bk.stop, "#") :
+         bk.pos == -1 ? "持空 " + str.tostring(bk.entry, "#") + ",損 " + str.tostring(bk.stop, "#") :
+         bk.pendDir != 0 ? "下一根開盤進場" : "空手"
+    cell(0, 8, "部位", color.silver)
+    cell(1, 8, posTxt, bk.pos == 1 ? color.red : bk.pos == -1 ? color.lime : color.white)
+    cell(0, 9, "本時段", color.silver)
+    cell(1, 9, (bk.sessPnl >= 0 ? "+" : "") + str.tostring(bk.sessPnl, "#") + " 元 / " + str.tostring(bk.trades) + " 筆",
+         bk.sessPnl >= 0 ? color.red : color.lime)
+    cell(0, 10, "狀態", color.silver)
+    cell(1, 10, bk.halted ? "連虧停手" : signalWin ? "可開新倉" : "不開新倉時段", bk.halted ? color.orange : color.white)
