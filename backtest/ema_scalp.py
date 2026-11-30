@@ -1,6 +1,6 @@
 """9/15 EMA scalping strategy on TX 5-minute bars, simulated as one TMF contract.
 
-Implements docs/strategy_spec.md (v1); "§n" in comments refers to its sections.
+Implements docs/strategy_spec.md (v1, plus §14-§15 experiments); "§n" in comments refers to its sections.
 Long and short are symmetric: `d` is +1 for long and -1 for short throughout.
 """
 from dataclasses import dataclass
@@ -29,17 +29,48 @@ class Params:
     htf_filter: bool = False  # §14: trade only in the direction of the 60-minute 9/15 EMA
 
 
-def load_day_bars(path="data/tx_5min.csv"):
+@dataclass(frozen=True)
+class Session:
+    """Trading windows in minutes after the session open (§5, §7; night session §15)."""
+    open: str               # HH:MM
+    first_signal: int       # first signal bar
+    last_signal: int        # last signal bar
+    time_exit: int          # positions are closed at this bar's open
+    settle_last_signal: int
+    settle_time_exit: int
+
+
+SESSIONS = {
+    "day": Session("08:45", 20, 270, 295, 250, 280),    # signals 09:05-13:15, exit 13:40; settlement 12:55 / 13:25
+    "night": Session("15:00", 20, 810, 835, 810, 835),  # signals 15:20-04:30, exit 04:55
+}
+
+
+def load_bars(path="data/tx_5min.csv", session="day"):
     df = pd.read_csv(path, parse_dates=["datetime"])
-    df = df[df["session"] == "day"].sort_values("datetime").reset_index(drop=True)
-    df["date"] = df["datetime"].dt.date
+    df = df[df["session"] == session].sort_values("datetime").reset_index(drop=True)
+    df["settlement"] = False
+    if session == "day":
+        # §5: a contract's last day session is its settlement day, unless it is still trading at the end of the data
+        day = df["datetime"].dt.date
+        last_day = day.groupby(df["contract"]).max()
+        newest = df["contract"].max()
+        df["settlement"] = day.isin({d for contract, d in last_day.items() if contract != newest})
+    return add_htf_trend(add_indicators(add_session_columns(df, session)), session)
+
+
+def add_session_columns(df, session):
+    """Session date (the day the session opened), minutes since the open, and the trading windows."""
+    s = SESSIONS[session]
+    since_open = df["datetime"] - pd.Timedelta(s.open + ":00")
+    df["date"] = since_open.dt.date
+    df["minute"] = (since_open - since_open.dt.normalize()) // pd.Timedelta("1min")
     df["hhmm"] = df["datetime"].dt.strftime("%H:%M")
-    # §5: a contract's last day session is its settlement day, unless it is still trading at the end of the data
-    last_day = df.groupby("contract")["date"].max()
-    newest = df["contract"].max()
-    settlement_days = {day for contract, day in last_day.items() if contract != newest}
-    df["settlement"] = df["date"].isin(settlement_days)
-    return add_htf_trend(add_indicators(df))
+    settle = df["settlement"].to_numpy(dtype=bool)
+    last_signal = np.where(settle, s.settle_last_signal, s.last_signal)
+    df["signal_window"] = (df["minute"] >= s.first_signal) & (df["minute"] <= last_signal)
+    df["time_exit"] = df["minute"] == np.where(settle, s.settle_time_exit, s.time_exit)
+    return df
 
 
 def add_indicators(df):
@@ -62,13 +93,13 @@ def add_indicators(df):
     return df
 
 
-def add_htf_trend(df):
-    """§14: sign of E9 - E15 on 60-minute day-session bars, as known when each 5-minute bar closes.
+def add_htf_trend(df, session="day"):
+    """§14: sign of E9 - E15 on 60-minute bars of the session, as known when each 5-minute bar closes.
 
-    Hours run from the 08:45 open (08:45-09:45 ... 12:45-13:45); only completed hours are used.
+    Hours run from the session open (day: 08:45-09:45 ... 12:45-13:45); only completed hours are used.
     """
     times = df["datetime"].astype("datetime64[ns]")
-    session_open = pd.to_datetime(df["date"].astype(str) + " 08:45").astype("datetime64[ns]")
+    session_open = pd.to_datetime(df["date"].astype(str) + " " + SESSIONS[session].open).astype("datetime64[ns]")
     hour_end = session_open + ((times - session_open) // pd.Timedelta("60min") + 1) * pd.Timedelta("60min")
     last_close = df["close"].groupby(hour_end).last()
     hourly = pd.DataFrame({"end": last_close.index, "close": last_close.to_numpy()})
@@ -88,9 +119,8 @@ def find_signals(df, p):
     body, rng, upper, lower = df["body"], df["rng"], df["upper"], df["lower"]
     hi_ema, lo_ema = np.maximum(e9, e15), np.minimum(e9, e15)
 
-    last_signal_bar = np.where(df["settlement"], "12:55", "13:15")
     first_dates = sorted(df["date"].unique())[:WARMUP_DAYS]
-    tradable = (df["hhmm"] >= "09:05") & (df["hhmm"] <= last_signal_bar) & ~df["date"].isin(first_dates)
+    tradable = df["signal_window"] & ~df["date"].isin(first_dates)
 
     not_tangled = df["crosses12"] <= 1
     env_long = (e9 > e15) & (df["e15_rise5"] >= p.k_slope * atr) & not_tangled
@@ -137,8 +167,7 @@ def simulate(df, p, signals=None):
     sig = find_signals(df, p) if signals is None else signals
     o, h, l, c = (df[k].to_numpy() for k in ("open", "high", "low", "close"))
     atr, body, avg_body = df["atr"].to_numpy(), df["body"].to_numpy(), df["avg_body"].to_numpy()
-    hhmm, dates = df["hhmm"].to_numpy(), df["date"].to_numpy()
-    time_exit = np.where(df["settlement"], "13:25", "13:40")
+    dates, time_exit = df["date"].to_numpy(), df["time_exit"].to_numpy()
     sig_dir, sig_kind, sig_pos = sig["dir"].to_numpy(), sig["kind"].to_numpy(), sig["position"].to_numpy()
     times = df["datetime"].to_numpy()
 
@@ -175,7 +204,7 @@ def simulate(df, p, signals=None):
                            "signal_time": times[sig_i], "entry_time": times[i], "entry": entry,
                            "stop": stop, "initial_stop": stop, "r": r, "target": entry + d * 2 * r,
                            "breakeven": False}
-            if pos is not None and (exit_at_open or hhmm[i] == time_exit[i]):
+            if pos is not None and (exit_at_open or time_exit[i]):
                 close(i, o[i] - pos["dir"] * SLIPPAGE, "early" if exit_at_open else "time")
                 exit_at_open = False
 

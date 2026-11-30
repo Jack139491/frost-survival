@@ -10,9 +10,8 @@ def make_bars(ohlc, start="2025-03-03 09:00", atr=100.0, avg_body=20.0, settleme
     times = pd.date_range(start, periods=len(ohlc), freq="5min")
     df = pd.DataFrame(ohlc, columns=["open", "high", "low", "close"], dtype=float)
     df["datetime"] = times
-    df["date"] = times.date
-    df["hhmm"] = times.strftime("%H:%M")
     df["settlement"] = settlement
+    es.add_session_columns(df, "day")
     df["atr"] = atr
     df["avg_body"] = avg_body
     df["body"] = (df["close"] - df["open"]).abs()
@@ -110,9 +109,9 @@ def test_time_exit_at_1340():
     assert t.reason == "time" and pd.Timestamp(t.exit_time).strftime("%H:%M") == "13:40"
 
 
-def uptrend(ohlc):
+def uptrend(ohlc, start="2025-03-05 09:05"):
     """Bars inside a long environment: E9 10010 above E15 10000, E15 rising 60 points (0.6 ATR)."""
-    df = make_bars(ohlc, start="2025-03-05 09:05")
+    df = make_bars(ohlc, start=start)
     df["e9"], df["e15"], df["crosses12"], df["e15_rise5"] = 10010.0, 10000.0, 0, 60.0
     return df
 
@@ -160,6 +159,14 @@ def test_htf_filter_blocks_counter_trend_signals(htf_dir, expected):
 
 
 def test_no_signal_before_0905():
-    df = uptrend([(10055, 10060, 9990, 10058)])
-    df["hhmm"] = "09:00"
-    assert find_signals(df, Params())["dir"].iloc[0] == 0
+    df = uptrend([(10055, 10060, 9990, 10058)] * 2, start="2025-03-05 09:00")
+    assert list(find_signals(df, Params())["dir"]) == [0, 1]
+
+
+def test_night_session_windows():
+    times = pd.to_datetime(["2025-03-05 15:15", "2025-03-05 15:20", "2025-03-06 04:30",
+                            "2025-03-06 04:35", "2025-03-06 04:55"])
+    df = es.add_session_columns(pd.DataFrame({"datetime": times, "settlement": False}), "night")
+    assert list(df["signal_window"]) == [False, True, True, False, False]
+    assert list(df["time_exit"]) == [False, False, False, False, True]
+    assert set(df["date"].astype(str)) == {"2025-03-05"}  # the whole night belongs to the session that opened at 15:00
