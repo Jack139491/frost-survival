@@ -141,6 +141,24 @@ def test_no_signal_when_e15_too_flat():
     assert find_signals(df, Params())["dir"].iloc[0] == 0
 
 
+def test_htf_trend_uses_only_completed_hours(monkeypatch):
+    monkeypatch.setattr(es, "HTF_MIN_BARS", 1)
+    hour_closes = [100, 200, 0, 0, 0]  # 08:45, 09:45, 10:45, 11:45, 12:45 hours
+    df = es.add_htf_trend(make_bars([(c, c, c, c) for c in hour_closes for _ in range(12)], start="2025-03-03 08:45"))
+    htf = dict(zip(df["hhmm"], df["htf_dir"]))
+    assert htf["09:35"] == 0 and htf["09:40"] == 0  # first hour done at 09:45, both EMAs equal
+    assert htf["10:35"] == 0 and htf["10:40"] == 1  # second hour closes higher at 10:45
+    assert htf["11:35"] == 1 and htf["11:40"] == -1  # third hour's drop counts only from 11:45
+
+
+@pytest.mark.parametrize("htf_dir, expected", [(1, 1), (-1, 0), (0, 0)])
+def test_htf_filter_blocks_counter_trend_signals(htf_dir, expected):
+    df = uptrend([(10055, 10060, 9990, 10058)])
+    df["htf_dir"] = htf_dir
+    assert find_signals(df, Params(htf_filter=True))["dir"].iloc[0] == expected
+    assert find_signals(df, Params(htf_filter=False))["dir"].iloc[0] == 1
+
+
 def test_no_signal_before_0905():
     df = uptrend([(10055, 10060, 9990, 10058)])
     df["hhmm"] = "09:00"

@@ -1,8 +1,10 @@
 """Run the backtest described in docs/strategy_spec.md §11.
 
-    python3 -m backtest.run grid                       # 36-combination grid on the in-sample period
-    python3 -m backtest.run report --k-slope 0.5 --min-r-mult 5 --max-r-atr 2 --exit A
+    python3 -m backtest.run grid [--htf]               # 36-combination grid on the in-sample period
+    python3 -m backtest.run report --k-slope 0.5 --min-r-mult 5 --max-r-atr 2 --exit A [--htf]
                                                        # one parameter set, in-sample and out-of-sample
+
+--htf adds the 60-minute trend filter (§14).
 
 Results are written to reports/.
 """
@@ -29,14 +31,14 @@ def fmt(summary):
     return {k: round(v, 3) if isinstance(v, float) else v for k, v in summary.items()}
 
 
-def grid(df):
+def grid(df, htf):
     rows = []
     for values in itertools.product(*GRID.values()):
-        p = Params(**dict(zip(GRID, values)))
+        p = Params(**dict(zip(GRID, values)), htf_filter=htf)
         trades, _ = run_period(df, p, IN_SAMPLE)
         rows.append({**dict(zip(GRID, values)), **fmt(summarize(trades))})
     out = pd.DataFrame(rows)
-    out.to_csv("reports/grid_in_sample.csv", index=False)
+    out.to_csv(f"reports/grid_in_sample{'_htf' if htf else ''}.csv", index=False)
     print(out.to_string(index=False))
 
 
@@ -47,7 +49,7 @@ def breakdown(trades, key):
 
 
 def report(df, p):
-    tag = f"k{p.k_slope}_m{p.min_r_mult}_x{p.max_r_atr}_{p.exit_mode}"
+    tag = f"k{p.k_slope}_m{p.min_r_mult}_x{p.max_r_atr}_{p.exit_mode}{'_htf' if p.htf_filter else ''}"
     lines = [f"# 回測報告 {tag}", "", f"參數:`{p}`", ""]
     for name, period in (("樣本內", IN_SAMPLE), ("樣本外", OUT_OF_SAMPLE)):
         trades, skipped = run_period(df, p, period)
@@ -76,13 +78,14 @@ def main():
     ap.add_argument("--min-r-mult", type=float, default=Params.min_r_mult)
     ap.add_argument("--max-r-atr", type=float, default=Params.max_r_atr)
     ap.add_argument("--exit", default=Params.exit_mode, choices=["0", "A", "B"])
+    ap.add_argument("--htf", action="store_true", help="add the 60-minute trend filter (§14)")
     a = ap.parse_args()
     os.makedirs("reports", exist_ok=True)
     df = load_day_bars(a.data)
     if a.command == "grid":
-        grid(df)
+        grid(df, a.htf)
     else:
-        report(df, Params(a.k_slope, a.min_r_mult, a.max_r_atr, a.exit))
+        report(df, Params(a.k_slope, a.min_r_mult, a.max_r_atr, a.exit, a.htf))
 
 
 if __name__ == "__main__":

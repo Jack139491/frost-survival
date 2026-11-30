@@ -17,6 +17,7 @@ MAX_TRADE_LOSS = 1500   # NT$ (§8)
 MAX_DAY_LOSS = 4000     # NT$ (§8)
 MAX_CONSEC_LOSSES = 3   # (§8)
 WARMUP_DAYS = 2         # indicator warm-up: no trades on the first days of the data
+HTF_MIN_BARS = 15       # §14: 60-minute bars needed before the 60-minute EMAs are used
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class Params:
     min_r_mult: float = 5   # §6: minimum stop, in multiples of COST_POINTS
     max_r_atr: float = 2.0  # §6: maximum stop, in ATRs
     exit_mode: str = "0"    # §7: "0" none, "A" big opposite candle, "B" breakeven after 1R
+    htf_filter: bool = False  # §14: trade only in the direction of the 60-minute 9/15 EMA
 
 
 def load_day_bars(path="data/tx_5min.csv"):
@@ -37,7 +39,7 @@ def load_day_bars(path="data/tx_5min.csv"):
     newest = df["contract"].max()
     settlement_days = {day for contract, day in last_day.items() if contract != newest}
     df["settlement"] = df["date"].isin(settlement_days)
-    return add_indicators(df)
+    return add_htf_trend(add_indicators(df))
 
 
 def add_indicators(df):
@@ -57,6 +59,25 @@ def add_indicators(df):
     side = np.sign(df["e9"] - df["e15"])
     df["crosses12"] = (side != side.shift(1)).astype(int).rolling(12).sum()
     df["e15_rise5"] = df["e15"] - df["e15"].shift(5)
+    return df
+
+
+def add_htf_trend(df):
+    """§14: sign of E9 - E15 on 60-minute day-session bars, as known when each 5-minute bar closes.
+
+    Hours run from the 08:45 open (08:45-09:45 ... 12:45-13:45); only completed hours are used.
+    """
+    times = df["datetime"].astype("datetime64[ns]")
+    session_open = pd.to_datetime(df["date"].astype(str) + " 08:45").astype("datetime64[ns]")
+    hour_end = session_open + ((times - session_open) // pd.Timedelta("60min") + 1) * pd.Timedelta("60min")
+    last_close = df["close"].groupby(hour_end).last()
+    hourly = pd.DataFrame({"end": last_close.index, "close": last_close.to_numpy()})
+    e9 = hourly["close"].ewm(span=9, adjust=False).mean()
+    e15 = hourly["close"].ewm(span=15, adjust=False).mean()
+    hourly["htf_dir"] = np.where(np.arange(1, len(hourly) + 1) >= HTF_MIN_BARS, np.sign(e9 - e15), 0)
+    known = pd.merge_asof(pd.DataFrame({"t": times + pd.Timedelta("5min")}), hourly[["end", "htf_dir"]],
+                          left_on="t", right_on="end", direction="backward")
+    df["htf_dir"] = known["htf_dir"].fillna(0).to_numpy()
     return df
 
 
@@ -97,6 +118,9 @@ def find_signals(df, p):
 
     is_long = tradable & env_long & (pos_long != "") & (kind_long != "")
     is_short = tradable & env_short & (pos_short != "") & (kind_short != "")
+    if p.htf_filter:
+        is_long &= df["htf_dir"] == 1
+        is_short &= df["htf_dir"] == -1
     return pd.DataFrame({
         "dir": np.where(is_long, 1, np.where(is_short, -1, 0)),
         "kind": np.where(is_long, kind_long, np.where(is_short, kind_short, "")),
