@@ -47,7 +47,9 @@ SESSIONS = {
 
 
 def load_bars(path="data/tx_5min.csv", session="day"):
-    df = pd.read_csv(path, parse_dates=["datetime"])
+    """Bars of one session from a CSV, or from several CSVs covering consecutive periods."""
+    paths = [path] if isinstance(path, str) else path
+    df = pd.concat([pd.read_csv(p, parse_dates=["datetime"]) for p in paths]).drop_duplicates("datetime", keep="last")
     df = df[df["session"] == session].sort_values("datetime").reset_index(drop=True)
     df["settlement"] = False
     if session == "day":
